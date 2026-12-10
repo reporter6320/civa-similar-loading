@@ -20,4 +20,18 @@ python3 civa_match.py --data data/base.xlsx --data data/extra_loading.xlsx \
                       --query 2024-09-17-38-ld                    > results/09_after_adding.txt
 python3 civa_match.py --data data/base.xlsx --data data/extra_loading.xlsx \
                       --query 2024-09-17-35-ld                    > results/10_query_new_row.txt
+
+# Solution B: match probabilities under measurement error
+python3 civa_match.py --data $DATA --query 2024-09-17-38-ld --method probabilistic \
+                                                                  > results/11_prob_trusted.txt
+python3 civa_match.py --data $DATA --query 2024-09-17-38-ld --method probabilistic \
+                      --noise-scale 0.5                           > results/12_prob_half_noise.txt
+python3 civa_match.py --data $DATA --query 2024-09-18-87-ld --method probabilistic \
+                                                                  > results/13_prob_no_match.txt
+
+# Solution C: matched comparison of work methods, with balance diagnostics
+python3 civa_balance.py --data $DATA --treatment action_L01_crane_while_driving \
+                                                                  > results/14_balance_L01.txt
+python3 civa_balance.py --data $DATA --treatment action_L04_both_sides_share \
+                                                                  > results/15_balance_L04.txt
 echo "done: see results/"

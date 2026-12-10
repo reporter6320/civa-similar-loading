@@ -12,7 +12,13 @@
 \begin{document}
 \maketitle
 
-\noindent Given one loading phase, the tool (\code{civa\_match.py}) returns a ranked list of other loading phases. Each match comes with a feature-by-feature explanation of why it is similar. When nothing is close enough, the tool returns \emph{no match}. The data are 47 loading phases from one Komatsu 895 at Björsjö, 17--19 September 2024.
+\noindent Given one loading phase, the tool (\code{civa\_match.py}) returns a ranked list of other loading phases. Each match comes with a feature-by-feature explanation of why it is similar. When nothing is close enough, the tool returns \emph{no match}. The data are 47 loading phases from one Komatsu 895 at Björsjö, 17--19 September 2024. Three solutions are provided:
+\begin{description}
+\item[A. Tolerance retrieval:] a yes/no rule per feature, with explanations and \emph{no match} (Sections 1--4).
+\item[B. Probabilistic retrieval:] $P(\text{match})$ when the inputs are resampled under a data-calibrated error model (Section 5).
+\item[C. Matched method comparison:] phases worked with a method are matched to similar phases worked without it; covariate balance is checked before outcomes are compared (Section 6).
+\end{description}
+A and B never use outcomes; C uses them only after the matching is fixed.
 
 \section{What makes two loading situations comparable}
 Only \code{situation\_start\_*} columns are used. The Columns sheet marks them \emph{causal}, meaning they are known when loading starts, and the script refuses to run if a chosen column is not. Hindsight columns (\code{situation\_during\_*}), actions, consequences, outcomes and scores are never used for retrieval.
@@ -107,6 +113,71 @@ Wood and distance carry over into the phase. Slope and wetness measured at a sin
 
 \textbf{Outcome (diagnostic only).} Matched pairs do not have more similar loading minutes per m$^3$ than random pairs (median $|\Delta\log|$ 0.27 vs 0.29, $p=0.57$). The point of matching is to expose method and operator differences, which then drive the remaining variation. Still, the result shows that the starting situation explains little of the loading time here. Only 5 of 49 matched pairs are consecutive loads.
 
+\section{Solution B: how sure is a match?}
+Solution A treats the inputs as exact, but they aren't. Wood comes from a pile model, and terrain and landing distance are read at one point while loading covers a strip. B resamples the inputs 1{,}000 times, re-applies the rule from A each time, and reports $P(\text{match})$:
+\begin{itemize}
+\item trust if $\ge 0.8$;
+\item plausible if $\ge 0.5$;
+\item weak if $\ge 0.2$;
+\item no match below $0.2$.
+\end{itemize}
+
+\textbf{Error model.}
+\begin{itemize}
+\item \emph{Terrain and landing distance:} the noise is the spread of (mean during loading $-$ value at start) across usable phases: $\pm$53\,m for landing distance, $\pm$0.059 for side slope and $\pm$0.10 for wetness (1 SD). This is a population-level calibration; a query's own hindsight values are never used.
+\item \emph{Wood:} a $\pm$20\,\% lognormal error is assumed, because no ground truth exists for the pile model.
+\end{itemize}
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+& median best $P$ & trusted & plausible+ & no match\\
+\midrule
+Error model as calibrated & 0.27 & 0/36 & 2/36 & 12/36\\
+Error halved & 0.70 & 14/36 & 30/36 & 5/36\\
+\bottomrule
+\end{tabular}\end{center}
+
+\begin{itemize}
+\item \textbf{Query 17-38:} its best candidates are only \emph{weak} under the calibrated model (18-76: 0.36, 17-35: 0.33), but \emph{trusted} with the error halved (0.93 and 0.88).
+\item \textbf{Query 18-87:} stays at no match under both models.
+\item \textbf{Agreement with A:} for all 31 queries that have matches, B's top candidate is one of A's matches. B does not change \emph{who} is most similar; it changes how much to trust it.
+\end{itemize}
+
+The tolerances are about the same size as the uncertainty in the start-point inputs, so no two strips can be \emph{certified} comparable with today's data.
+
+\section{Solution C: comparing work methods}
+The purpose of finding similar situations is to judge methods, and situation confounds that comparison. C proceeds in four steps:
+\begin{enumerate}
+\item Split the phases at the median of a work-method column.
+\item Match each treated phase to its nearest control using A's distance (with replacement, caliper $D\le1$, vetoes applied).
+\item Check balance with standardised mean differences (SMD).
+\item Only if balance is acceptable, compare outcomes within pairs, with bootstrap 95\,\% intervals.
+\end{enumerate}
+
+\textbf{Crane use while driving (L01 $>$ 0.29).} 15 of 18 treated phases are matched, using 7 distinct controls.
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Feature & SMD before & after\\
+\midrule
+Distance to landing & $-0.96$ & $-0.09$\\
+Wood within reach & 0.68 & $-0.04$\\
+Wetness & 0.59 & 0.10\\
+Slope along heading & $-0.04$ & $-0.41$\\
+\bottomrule
+\end{tabular}\end{center}
+
+\begin{itemize}
+\item \textbf{Before matching:} the operator loaded on the move more often near the landing, with more wood in reach and on wetter ground.
+\item \textbf{After matching:} the main confounders are balanced. Only slope along the heading is worse, and that is a point-sampled feature already shown to be unreliable.
+\item \textbf{Outcomes:} no difference is detectable (loading min/m$^3$: $+0.11$ log, CI $[-0.11, 0.35]$; duration: $-3.4$\,min, CI $[-8.6, 1.3]$).
+\item \textbf{Confounding matters:} matching changes the naive estimate of new ground driven from $-57$ to $-114$\,m$^2$.
+\end{itemize}
+
+\textbf{Loading from both sides (L04 $>$ 0.24).} Matching makes terrain balance \emph{worse} (roughness SMD 0.28 $\to$ 0.93). This dataset has no comparable controls, so the method cannot be evaluated here, and C reports that instead of an outcome difference.
+
 \section{Shortcomings of the data}
 \begin{itemize}
 \item \textbf{Few comparable phases.} There are 47 loading phases from one machine, one site and three days; 36 are usable, with a median of three matches each.
@@ -116,12 +187,14 @@ Wood and distance carry over into the phase. Slope and wetness measured at a sin
 \item \textbf{Estimated volumes.} 19 of 36 usable phases have estimated load volumes, and the bunk estimate saturates at 25\,m$^3$.
 \item \textbf{Columns covering only part of the data.} Work-order columns exist only from 18 September. Landing-model columns grow over time.
 \item \textbf{Bad positions.} One landing distance is 26.7\,km.
+\item \textbf{Input uncertainty about as large as the tolerances} (Solution B): the median best match passes only 27\,\% of the time.
+\item \textbf{Too few controls per method} (Solution C): 7 controls are reused for 15 treated phases, and loading from both sides cannot be balanced at all.
 \item \textbf{Confounding.} There is one operator, one stand and one season, and everything is confounded with time and with how far the stand had been worked.
 \end{itemize}
 
 \section{What would help}
 \begin{itemize}
-\item Situation summarised over the strip about to be loaded (planned trail geometry) rather than at a point.
+\item Situation summarised over the strip about to be loaded (planned trail geometry) rather than at a point. Solution B estimates the gain: halving input uncertainty lifts the median best $P(\text{match})$ from 0.27 to 0.70.
 \item Harvester production files with log positions, to check the pile model.
 \item Per-stop crane data, which gives many more comparable units.
 \item Forwarder reports or crane-scale weights for every load.

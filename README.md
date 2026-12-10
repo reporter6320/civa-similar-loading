@@ -2,6 +2,16 @@
 
 Give the tool one forwarder **loading phase** and it returns the other loading phases that started under similar working conditions. Each match comes with a feature-by-feature explanation. If nothing is close enough, the tool returns **no match**.
 
+Three solutions are provided. Each one answers the question more fully than the one before:
+
+| | Solution | Answers | Run |
+|---|---|---|---|
+| **A** | Tolerance retrieval | "Which loading phases are similar, and why?" A yes/no rule per feature, with explanations and *no match* | `civa_match.py --query ID` |
+| **B** | Probabilistic retrieval | "How sure can we be?" P(match) when the inputs are resampled under a data-calibrated error model | `civa_match.py --query ID --method probabilistic` |
+| **C** | Matched method comparison | "What is similarity for?" Matches phases worked with method X to similar phases worked without it, checks covariate balance, then compares outcomes | `civa_balance.py --treatment action_…` |
+
+A and B never use outcomes. C uses outcomes only *after* the matching is fixed. Sections 1–4 cover A, 5 covers B, 6 covers C.
+
 The dataset is not in this repository. Put the workbook at `data/civa_training_dataset.xlsx`; `data/` is git-ignored.
 
 ## How to run
@@ -12,6 +22,11 @@ python civa_match.py --data data/civa_training_dataset.xlsx --query 2024-09-17-3
 python civa_match.py --data data/civa_training_dataset.xlsx --list       # all loading phases + quality flags
 python civa_match.py --data data/civa_training_dataset.xlsx --validate   # sanity checks
 ./run_demo.sh                                # reproduces everything below into results/ (git-ignored: it prints dataset rows)
+```
+
+```bash
+python civa_match.py --data data/civa_training_dataset.xlsx --query 2024-09-17-38-ld --method probabilistic
+python civa_balance.py --data data/civa_training_dataset.xlsx --treatment action_L01_crane_while_driving
 ```
 
 Options: `--top N` sets how many matches to show, `--rejected N` sets how many of the closest rejected candidates to show (with the reason), and `--include-flagged` also searches phases that failed the quality checks.
@@ -103,7 +118,66 @@ python civa_match.py --data data/base.xlsx --data data/extra_loading.xlsx --quer
 
 4. Only 5 of 49 matched pairs are consecutive loads, so the tool is not just finding "the load before".
 
-## 5. Shortcomings of the data
+## 5. Solution B: how sure is a match? (`--method probabilistic`)
+
+Solution A treats the inputs as exact, but they aren't:
+- the wood amounts come from a pile model;
+- slope, wetness and landing distance are read at the one point where loading starts, while loading covers a whole strip.
+
+B resamples every input and re-applies A's acceptance rule 1,000 times. It reports **P(match)**, graded as follows:
+
+| P(match) | grade |
+|---|---|
+| ≥ 0.8 | trust |
+| ≥ 0.5 | plausible |
+| ≥ 0.2 | weak |
+| < 0.2 | no match |
+
+**Error model.**
+- **Terrain and landing distance:** the noise is calibrated from the data, as the spread of (mean during loading − value at start) across usable phases. That comes to ±53 m landing distance, ±0.059 side slope and ±0.10 wetness (1 SD). It measures how well a start point describes the strip. It is a population-level calibration and never uses the query's own hindsight values.
+- **Wood:** a ±20 % lognormal error is *assumed*, because no ground truth exists for the pile model. `--noise-scale` scales the whole error model.
+
+| | median best P(match) per query | queries with a trusted match (P ≥ 0.8) | plausible or better (P ≥ 0.5) | no match (P < 0.2) |
+|---|---|---|---|---|
+| error model as calibrated | 0.27 | 0 of 36 | 2 of 36 | 12 of 36 |
+| error halved (`--noise-scale 0.5`) | 0.70 | 14 of 36 | 30 of 36 | 5 of 36 |
+
+- **Query 17-38:**
+  - With the calibrated error, the best candidates are 18-76 (P 0.36) and 17-35 (0.33). Both are *weak*.
+  - With the error halved, 17-35 (0.93) and 18-76 (0.88) are *trusted*.
+- **Query 18-87:** stays at no match under both error models (best P 0.02).
+- **Agreement with A:** for every query that has matches, B's top candidate is one of A's matches (31/31). So B doesn't change *who* is most similar. It changes how much to trust it.
+
+**What this means.** The tolerances are about the same size as the uncertainty in the start-point inputs. With today's data, no two strips can be *certified* comparable. The best candidates are clear, but they are still uncertain. Halving the input uncertainty, for example by summarising terrain over the strip instead of at a point, turns most queries from weak to trusted matches. This puts a number on the most valuable data improvement in section 8.
+
+## 6. Solution C: comparing work methods in comparable situations (`civa_balance.py`)
+
+The reason to find similar situations is to judge whether one way of working beats another. Situation confounds that comparison, so C treats it as a matching problem from causal inference:
+- **Split:** phases are split at the median of a work-method column ("treated" = above the median).
+- **Match:** each treated phase is matched to its nearest control by A's distance, with replacement, with caliper D ≤ 1 and the vetoes applied.
+- **Check balance:** covariate balance is checked with standardised mean differences (SMD).
+- **Compare outcomes:** only if balance is acceptable are the outcomes compared within pairs, with a bootstrap 95 % CI.
+
+**Crane use while driving (`action_L01_crane_while_driving` > 0.29).** 15 of 18 treated phases are matched, using 7 distinct controls.
+
+| feature | SMD before | after |
+|---|---|---|
+| distance to landing | −0.96 | −0.09 |
+| wood within reach | 0.68 | −0.04 |
+| wetness | 0.59 | 0.10 |
+| slope along heading | −0.04 | −0.41 |
+
+- **Before matching:** the operator loaded on the move more often close to the landing, with more wood in reach and on wetter ground. A naive comparison would credit or blame the method for those conditions.
+- **After matching:** the main confounders are balanced. Only slope along the heading is worse, and that is the point-sampled feature already shown to be unreliable.
+- **Outcomes (treated − control):**
+  - loading min/m³: +0.11 log, CI [−0.11, 0.35];
+  - duration: −3.4 min, CI [−8.6, 1.3];
+  - new ground: −114 m², CI [−247, 34].
+- **Reading:** no difference is detectable, and with 15 pairs over 7 reused controls, only large effects could be. Matching also changes the naive estimate of new ground driven from −57 to −114 m². Confounding matters.
+
+**Loading from both sides (`action_L04_both_sides_share` > 0.24).** Matching makes terrain balance *worse* (roughness SMD 0.28 → 0.93, slope along 0.73 → 0.88). This dataset has no controls in comparable terrain, so the method **cannot be evaluated here**. C says so instead of reporting an outcome difference.
+
+## 7. Shortcomings of the data
 
 - **Very few comparable phases.** There are 47 loading phases from one machine, one site and three days. 11 fail basic checks, and the median query has 3 acceptable matches. Any comparison of methods within a group rests on 1–5 loads.
 - **The situation is a point snapshot.** All `situation_start_*` values describe the machine's position at one instant. Loading spans several stops along a strip, which is why slope and wetness fail the hindsight check. Wood "within 15 m" also ignores where the next stops will be.
@@ -112,11 +186,13 @@ python civa_match.py --data data/base.xlsx --data data/extra_loading.xlsx --quer
 - **Load volumes are often estimated.** 19 of 36 usable phases have `outcome_load_m3_estimated = TRUE`, and the bunk estimate saturates at 25 m³. Any outcome comparison inherits this noise.
 - **Columns that exist for only part of the data.** Work-order columns (`target_share`, `nearest_target_m`) appear only from the afternoon of 18 Sep. Landing-model columns grow over time, so they act as a clock.
 - **Bad positions.** One landing distance is 26.7 km, a position glitch.
+- **Input uncertainty is as large as the tolerances** (Solution B). Under a data-calibrated error model, the median best match passes only 27 % of the time.
+- **Too few controls per method** (Solution C). Matching reuses 7 controls for 15 treated phases. For loading from both sides, no balanced comparison exists at all.
 - **Things that cannot be compared.** There is one operator, one machine, one stand and one season. Everything is confounded with time of day and with how far the felling area had been worked.
 
-## 6. What would make comparisons more reliable
+## 8. What would make comparisons more reliable
 
-- **Describe the whole loading area, not a point.** Wood volume, slope and wetness summarised over the strip the operator is about to load, using the planned or known strip geometry, for example the wood within 15 m of the next 50 m of trail. That would be known beforehand and far more representative.
+- **Describe the whole loading area, not a point.** Wood volume, slope and wetness summarised over the strip the operator is about to load, using the planned or known strip geometry, for example the wood within 15 m of the next 50 m of trail. That would be known beforehand and far more representative. Solution B estimates the gain: halving the input uncertainty raises the median best P(match) from 0.27 to 0.70, and the number of queries with a trusted match from 0 to 14 of 36.
 - **Measured wood.** Harvester production files (StanForD .hpr) with log positions per assortment, so the pile model can be checked against what was actually cut.
 - **Per-stop data.** Crane-cycle and stop positions, so loading can be compared stop by stop instead of phase by phase. That gives many more comparable units.
 - **Reliable volumes.** Forwarder reports (or crane scale weights) for every load.
@@ -127,7 +203,8 @@ python civa_match.py --data data/base.xlsx --data data/extra_loading.xlsx --quer
 
 | file | what |
 |---|---|
-| `civa_match.py` | loading, features, quality flags, retrieval, explanations, validation |
+| `civa_match.py` | Solutions A and B: loading, features, quality flags, retrieval, P(match), explanations, validation |
+| `civa_balance.py` | Solution C: matched comparison of work methods with balance diagnostics |
 | `make_holdout.py` | splits the workbook into `base.xlsx` + `extra_loading.xlsx` (same format) |
 | `run_demo.sh` | reproduces every result into `results/` |
 | `report/` | the same write-up as LaTeX and PDF |

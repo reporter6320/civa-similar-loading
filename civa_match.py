@@ -135,15 +135,21 @@ def check_causal(dictionary: pd.DataFrame) -> None:
 # --------------------------------------------------------------------------
 # Features and quality flags
 # --------------------------------------------------------------------------
-def build_features(phases: pd.DataFrame) -> pd.DataFrame:
-    L = phases[phases["phase"] == "loading"].copy()
-    s = lambda c: pd.to_numeric(L[f"situation_start_{c}"], errors="coerce")  # noqa: E731
+def raw_situation(phases: pd.DataFrame) -> pd.DataFrame:
+    """Loading rows, situation_start_* columns as numbers, indexed by phase_id."""
+    L = phases[phases["phase"] == "loading"].set_index("phase_id")
+    return L[[c for c in RAW_COLUMNS]].apply(pd.to_numeric, errors="coerce")
+
+
+def features_from_raw(R: pd.DataFrame) -> pd.DataFrame:
+    """Vectorised feature construction (also used on resampled inputs)."""
+    s = lambda c: R[f"situation_start_{c}"]  # noqa: E731
     wood, init = s("wood_15m_m3"), s("wood_15m_initial_m3")
     has_wood = wood > 0
-    f = pd.DataFrame(index=L.index)
+    f = pd.DataFrame(index=R.index)
     f["wood_15m_m3"] = wood
     f["wood_15m_initial_m3"] = init
-    f["depletion"] = np.where(init > 0, 1 - wood / init, np.nan)
+    f["depletion"] = np.where(init > 0, (1 - wood / init).clip(0, 1), np.nan)
     for a in ("Bollsta", "Tunadal", "Barrmassa"):
         f[f"share_{a.lower()}"] = np.where(has_wood, s(f"wood_{a}_m3") / wood, np.nan)
     f["landing_dist_m"] = s("landing_dist_m")
@@ -151,6 +157,13 @@ def build_features(phases: pd.DataFrame) -> pd.DataFrame:
     f["abs_slope_along"] = s("slope_along").abs()
     f["roughness"] = s("roughness")
     f["wetness"] = s("wetness")
+    return f
+
+
+def build_features(phases: pd.DataFrame) -> pd.DataFrame:
+    L = phases[phases["phase"] == "loading"].copy()
+    f = features_from_raw(raw_situation(phases))
+    f.index = L.index
 
     flags = []
     for i in L.index:
@@ -233,6 +246,111 @@ def search(feats: pd.DataFrame, query_id: str, top: int = 5,
 
 
 # --------------------------------------------------------------------------
+# Solution B: probabilistic retrieval (Monte Carlo over measurement error)
+# --------------------------------------------------------------------------
+# The situation inputs are not exact. Wood comes from a pile model, and terrain
+# and landing distance are sampled at one point while loading covers a strip.
+# We resample the inputs under an explicit error model and report how often each
+# candidate passes the same acceptance rule: P(match).
+WOOD_REL_SD = 0.20     # assumed relative error of pile-model wood amounts (lognormal)
+TERRAIN = ["landing_dist_m", "slope_across", "slope_along", "roughness", "wetness"]
+P_TRUST, P_PLAUSIBLE, P_WEAK = 0.80, 0.50, 0.20
+
+
+def noise_model(phases: pd.DataFrame, usable: pd.Index, scale: float = 1.0) -> dict:
+    """SD per terrain column = spread of (during-loading mean − start value) across
+    usable phases. This is calibration at population level: it measures how well a
+    start-point value describes the loading strip. It never uses the query's own
+    hindsight values."""
+    L = phases[phases["phase"] == "loading"].set_index("phase_id").loc[usable]
+    sd = {}
+    for v in TERRAIN:
+        s = pd.to_numeric(L[f"situation_start_{v}"], errors="coerce")
+        d = pd.to_numeric(L.get(f"situation_during_{v}"), errors="coerce")
+        if "slope" in v:
+            s, d = s.abs(), d.abs()
+        gap = (d - s).dropna()
+        sd[v] = scale * float(gap.std()) if len(gap) >= 5 else math.nan
+    sd["wood_rel"] = scale * WOOD_REL_SD
+    return sd
+
+
+def _resample(R: pd.DataFrame, sd: dict, rng) -> pd.DataFrame:
+    P = R.copy()
+    n = len(P)
+    for c in ["wood_15m_m3", "wood_15m_initial_m3", "wood_Tunadal_m3", "wood_Bollsta_m3",
+              "wood_Barrmassa_m3"]:
+        col = f"situation_start_{c}"
+        P[col] = P[col] * np.exp(rng.normal(0, sd["wood_rel"], n) - sd["wood_rel"] ** 2 / 2)
+    # remaining wood cannot exceed the initial amount
+    P["situation_start_wood_15m_m3"] = np.minimum(P["situation_start_wood_15m_m3"],
+                                                  P["situation_start_wood_15m_initial_m3"])
+    for v in TERRAIN:
+        if not math.isnan(sd[v]):
+            col = f"situation_start_{v}"
+            P[col] = P[col] + rng.normal(0, sd[v], n)
+    P["situation_start_landing_dist_m"] = P["situation_start_landing_dist_m"].clip(lower=0)
+    P["situation_start_roughness"] = P["situation_start_roughness"].clip(lower=0)
+    P["situation_start_wetness"] = P["situation_start_wetness"].clip(0, 1)
+    return P
+
+
+def _accept_matrix(F: np.ndarray, qi: int) -> np.ndarray:
+    """Vectorised version of the acceptance rule in compare()/search()."""
+    tol = np.array([ft.tol for ft in FEATURES])
+    w = np.array([ft.weight for ft in FEATURES])
+    veto = np.array([ft.veto for ft in FEATURES])
+    d = np.abs(F - F[qi]) / tol
+    valid = ~np.isnan(d)
+    wv = np.where(valid, w, 0.0)
+    den = wv.sum(1)
+    D = np.sqrt(np.where(valid, w * d * d, 0).sum(1) / np.where(den > 0, den, np.nan))
+    vetoed = np.where(valid, d > veto, False).any(1)
+    return (D <= MAX_DISTANCE) & ~vetoed & (den / w.sum() >= MIN_COVERAGE)
+
+
+def match_probability(phases: pd.DataFrame, feats: pd.DataFrame, query_id: str,
+                      n_draws: int = 1000, seed: int = 0, scale: float = 1.0) -> pd.Series:
+    usable = feats.index[feats["flags"] == ""]
+    R = raw_situation(phases).loc[usable]
+    sd = noise_model(phases, usable, scale)
+    qi = R.index.get_loc(query_id)
+    rng = np.random.default_rng(seed)
+    names = [ft.name for ft in FEATURES]
+    hits = np.zeros(len(R))
+    for _ in range(n_draws):
+        F = features_from_raw(_resample(R, sd, rng))[names].to_numpy(float)
+        hits += _accept_matrix(F, qi)
+    p = pd.Series(hits / n_draws, index=R.index)
+    same_load = feats.loc[usable, "load_id"] == feats.at[query_id, "load_id"]
+    return p[~same_load.to_numpy()]
+
+
+def grade(p: float) -> str:
+    return "trust" if p >= P_TRUST else "plausible" if p >= P_PLAUSIBLE else "weak"
+
+
+def search_probabilistic(phases, feats, query_id, top=5, n_draws=1000, seed=0, scale=1.0):
+    res = search(feats, query_id, top=10_000)          # deterministic pass + explanations
+    if "no_match_reason" in res and res["query_flags"]:
+        return res
+    p = match_probability(phases, feats, query_id, n_draws, seed, scale)
+    every = res["matches"] + res["rejected"]
+    for r in every:
+        r["p_match"] = float(p.get(r["id"], 0.0))
+    every.sort(key=lambda r: (-r["p_match"], r["distance"]))
+    res["matches"] = [r for r in every if r["p_match"] >= P_WEAK][:top]
+    res["rejected"] = [r for r in every if r["p_match"] < P_WEAK]
+    res["noise"] = noise_model(phases, feats.index[feats["flags"] == ""], scale)
+    res["n_draws"] = n_draws
+    if res["matches"]:
+        res.pop("no_match_reason", None)
+    else:
+        res["no_match_reason"] = f"no candidate reaches P(match) ≥ {P_WEAK}"
+    return res
+
+
+# --------------------------------------------------------------------------
 # Presentation
 # --------------------------------------------------------------------------
 def _fmt(v, ft: Feature) -> str:
@@ -271,9 +389,19 @@ def print_result(res: dict, show_rejected: int = 3) -> None:
         print(f"  ! flags: {res['query_flags']}")
     if "no_match_reason" in res:
         print(f"\n  NO MATCH: {res['no_match_reason']}")
+    prob = "p_match" in (res["matches"] + res["rejected"] + [{}])[0]
+    if prob:
+        nz = res["noise"]
+        print(f"  method: probabilistic, {res['n_draws']} draws; error model: wood ×e^N(0,"
+              f"{nz['wood_rel']:.2f}), landing ±{nz['landing_dist_m']:.0f} m, side slope "
+              f"±{nz['slope_across']:.3f}, wetness ±{nz['wetness']:.3f} (1 SD)")
     for k, r in enumerate(res["matches"], 1):
         sim = 1 / (1 + r["distance"])
-        print(f"\n  #{k} {r['id']}  distance {r['distance']:.2f}  "
+        tag = ""
+        if prob:
+            tag = (f"  P(match) {r['p_match']:.2f} "
+                   f"[{grade(r['p_match'])}]")
+        print(f"\n  #{k} {r['id']}  distance {r['distance']:.2f}{tag}  "
               f"(similarity {sim:.2f}, {r['coverage']:.0%} of features compared)"
               f"{'  [' + r['row']['_source'] + ']' if r['row']['_source'] else ''}")
         for line in explain(r):
@@ -281,7 +409,8 @@ def print_result(res: dict, show_rejected: int = 3) -> None:
     if show_rejected and res["rejected"]:
         print("\n  Closest rejected candidates:")
         for r in res["rejected"][:show_rejected]:
-            print(f"  x {r['id']}  distance {r['distance']:.2f} — " + "; ".join(r["reasons"]))
+            why = (f"P(match) {r['p_match']:.2f}" if prob else "; ".join(r["reasons"]))
+            print(f"  x {r['id']}  distance {r['distance']:.2f} — {why}")
             for line in explain(r):
                 print(line)
 
@@ -374,6 +503,13 @@ def main(argv=None) -> int:
     ap.add_argument("--rejected", type=int, default=3, help="closest rejected to show")
     ap.add_argument("--include-flagged", action="store_true",
                     help="also search phases with quality flags (not recommended)")
+    ap.add_argument("--method", choices=["tolerance", "probabilistic"], default="tolerance",
+                    help="tolerance: yes/no rule (A); probabilistic: P(match) under "
+                         "measurement error (B)")
+    ap.add_argument("--draws", type=int, default=1000, help="Monte Carlo draws (B)")
+    ap.add_argument("--noise-scale", type=float, default=1.0,
+                    help="multiply the error model (B); 0.5 = trust inputs more")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--list", action="store_true", help="list loading phases and flags")
     ap.add_argument("--validate", action="store_true", help="outcome sanity check")
     a = ap.parse_args(argv)
@@ -384,7 +520,10 @@ def main(argv=None) -> int:
         list_phases(feats)
     if a.validate:
         validate(feats, phases)
-    if a.query:
+    if a.query and a.method == "probabilistic":
+        print_result(search_probabilistic(phases, feats, a.query, a.top, a.draws, a.seed,
+                                          a.noise_scale), a.rejected)
+    elif a.query:
         print_result(search(feats, a.query, a.top, a.include_flagged), a.rejected)
     if not (a.list or a.validate or a.query):
         ap.print_help()
