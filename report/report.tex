@@ -1,0 +1,132 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,booktabs,amsmath,enumitem,hyperref,xcolor}
+\usepackage[utf8]{inputenc}
+\hypersetup{colorlinks,urlcolor=blue!60!black,linkcolor=black}
+\setlist{nosep,leftmargin=1.4em}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\title{Finding comparable forwarder loading situations\\\large CIVA thesis challenge}
+\author{Saumya}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\noindent Given one loading phase, the tool (\code{civa\_match.py}) returns a ranked list of other loading phases. Each match comes with a feature-by-feature explanation of why it is similar. When nothing is close enough, the tool returns \emph{no match}. The data are 47 loading phases from one Komatsu 895 at Björsjö, 17--19 September 2024.
+
+\section{What makes two loading situations comparable}
+Only \code{situation\_start\_*} columns are used. The Columns sheet marks them \emph{causal}, meaning they are known when loading starts, and the script refuses to run if a chosen column is not. Hindsight columns (\code{situation\_during\_*}), actions, consequences, outcomes and scores are never used for retrieval.
+
+\begin{center}\small
+\begin{tabular}{@{}lp{6.4cm}rr@{}}
+\toprule
+Feature & Why it matters for loading & Tolerance & Weight\\
+\midrule
+Wood within 15\,m now & Main driver: what the crane can reach & 2.5\,m$^3$ & 3\\
+Wood within 15\,m initially & Stand density along the strip & 4\,m$^3$ & 1\\
+Share already forwarded & Fresh strip versus picking leftovers & 0.25 & 1\\
+Assortment shares (3) & Sorting effort, piles per load & 0.15 & 0.5 each\\
+Distance to landing & Trip length, how full the operator wants the load & 50\,m & 1.5\\
+$|$side slope$|$, $|$slope along$|$ & Crane and stability work & 0.05, 0.06 & 1, 0.5\\
+Roughness & Moving between stops & 0.02 & 0.5\\
+Wetness (SLU map) & Ground bearing & 0.10 & 1\\
+\bottomrule
+\end{tabular}\end{center}
+
+\paragraph{Left out on purpose.}
+\begin{itemize}
+\item Work-order columns (\code{target\_share}, \code{nearest\_target\_m}) exist for only 17 of the 36 usable phases.
+\item Landing-model maturity (\code{landing\_slots\_known}, \code{stack\_located}) behaves like a clock rather than a working condition.
+\item \code{bunk\_m3} is machine state; it is used only as a quality flag.
+\item \code{pose\_valid} is constant.
+\end{itemize}
+
+\paragraph{Method.} Each feature contributes $d_j = |q_j - c_j|/\text{tol}_j$, and the overall distance is the weighted root mean square
+\[ D = \sqrt{\textstyle\sum_j w_j d_j^2 \big/ \sum_j w_j} \]
+over the features both phases have. A candidate is accepted when all of these hold:
+\begin{itemize}
+\item $D \le 1$;
+\item no feature exceeds its veto (2.5$\times$ for wood and landing distance, 3$\times$ otherwise);
+\item at least 70\,\% of the weight could be compared;
+\item it belongs to a different load.
+\end{itemize}
+Tolerances come from domain judgement, not from fitting; 36 phases are too few to fit them.
+
+\paragraph{Quality gate.} 11 of 47 loading phases are excluded, both as queries and as candidates. The reasons are:
+\begin{itemize}
+\item no wood within reach at the start, according to the pile model;
+\item more than 2\,m$^3$ already on the bunk;
+\item an implausible landing distance (26.7\,km);
+\item missing terrain.
+\end{itemize}
+
+\section{Examples}
+\textbf{Trusted: 2024-09-17-38 $\to$ 2024-09-17-35, $D=0.53$.} Ten of eleven features are within tolerance:
+\begin{itemize}
+\item wood within reach 10.4 vs 10.3\,m$^3$, and 12.0 vs 12.6\,m$^3$ initially;
+\item 13 vs 18\,\% already forwarded;
+\item nearly the same assortment mix;
+\item landing distance 153 vs 147\,m;
+\item flat ground.
+\end{itemize}
+Only roughness is 1.5$\times$ tolerance. The match survives perturbation of the weights and tolerances.
+
+\textbf{Rejected: 2024-09-18-87 vs 2024-09-17-43, $D=1.46$.} Wood is similar (7.3 vs 5.5\,m$^3$, 54 vs 51\,\% forwarded). But 87 is 183\,m from the landing on the wettest ground in the data (0.57), while 43 is 37\,m away on ground at 0.32. The landing-distance veto rejects it. Query 87 returns \emph{no match}, which is correct: it is a one-off situation in this data.
+
+\textbf{Borderline: 2024-09-19-97 vs 2024-09-18-80, $D=1.06$.} Everything matches except side slope: 80 starts at 24\,\%, the steepest in the data, against 13\,\%. Phase 80 has no match at all.
+
+Five of 36 usable queries return no match. The median query has three accepted matches (range 0--9).
+
+\section{Adding data without changing the code}
+\code{make\_holdout.py} moves four loading rows (17-35, 18-49, 18-76, 19-91) into \code{extra\_loading.xlsx}, keeping the same two-row Phases header.
+\begin{itemize}
+\item Without these rows, query 17-38 returns 18-50 ($D=0.82$) and 17-36 (0.85).
+\item With \code{--data base.xlsx --data extra\_loading.xlsx}, the held-back rows rank first (17-35, 0.53) and second (18-76, 0.63), tagged with their source file.
+\item The new rows can also be used as queries.
+\end{itemize}
+Any number of \code{.xlsx}/\code{.csv} files is accepted, and a repeated \code{phase\_id} keeps the last copy.
+
+\section{Do the matches make sense?}
+\textbf{Hindsight check.} Matched pairs are compared with all pairs on the \code{situation\_during\_*} columns. These are averages over the loading phase and are never used for matching.
+
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+During loading & matched median $|\Delta|$ & all pairs & permutation $p$\\
+\midrule
+Wood within 15\,m & 1.97\,m$^3$ & 2.95\,m$^3$ & 0.003\\
+Landing distance & 22\,m & 36\,m & 0.05\\
+Side slope & 0.022 & 0.019 & 0.34\\
+Wetness & 0.055 & 0.049 & 0.45\\
+\bottomrule
+\end{tabular}\end{center}
+
+Wood and distance carry over into the phase. Slope and wetness measured at a single start point do not.
+
+\textbf{Stability.} Random changes of $\times$0.5--1.5 to the weights and $\times$0.75--1.25 to the tolerances (50 runs) keep the original top match in the top three 95\,\% of the time.
+
+\textbf{Outcome (diagnostic only).} Matched pairs do not have more similar loading minutes per m$^3$ than random pairs (median $|\Delta\log|$ 0.27 vs 0.29, $p=0.57$). The point of matching is to expose method and operator differences, which then drive the remaining variation. Still, the result shows that the starting situation explains little of the loading time here. Only 5 of 49 matched pairs are consecutive loads.
+
+\section{Shortcomings of the data}
+\begin{itemize}
+\item \textbf{Few comparable phases.} There are 47 loading phases from one machine, one site and three days; 36 are usable, with a median of three matches each.
+\item \textbf{Point snapshots.} Situations describe one position, while loading spans a whole strip. This is why slope and wetness fail the hindsight check.
+\item \textbf{Modelled wood.} The pile model reports 0\,m$^3$ within reach at the start of seven loading phases. At least four of these still loaded 17--25\,m$^3$.
+\item \textbf{Segmentation.} Six loading phases start with 25\,m$^3$ (the estimate's maximum) on the bunk. Some loading phases last 1.1--2.7\,h.
+\item \textbf{Estimated volumes.} 19 of 36 usable phases have estimated load volumes, and the bunk estimate saturates at 25\,m$^3$.
+\item \textbf{Columns covering only part of the data.} Work-order columns exist only from 18 September. Landing-model columns grow over time.
+\item \textbf{Bad positions.} One landing distance is 26.7\,km.
+\item \textbf{Confounding.} There is one operator, one stand and one season, and everything is confounded with time and with how far the stand had been worked.
+\end{itemize}
+
+\section{What would help}
+\begin{itemize}
+\item Situation summarised over the strip about to be loaded (planned trail geometry) rather than at a point.
+\item Harvester production files with log positions, to check the pile model.
+\item Per-stop crane data, which gives many more comparable units.
+\item Forwarder reports or crane-scale weights for every load.
+\item More operators, machines, sites and weather conditions.
+\item Work-order information from the first load.
+\end{itemize}
+
+\end{document}
